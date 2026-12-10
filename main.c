@@ -142,7 +142,9 @@ static void present(void) {
     wait_vblank();
     REG_DMA3SAD = (uint32_t)(uintptr_t)g_fb;
     REG_DMA3DAD = 0x06000000;
-    REG_DMA3CNT = (FRAME_PIXELS / 2) | 0x80000000u; /* 32-bit words, copy now */
+    /* Bit 26 selects 32-bit transfers. Without it the count is read as halfwords, so
+       only half the frame reaches VRAM and the lower half of the screen stays black. */
+    REG_DMA3CNT = (FRAME_PIXELS / 2) | 0x04000000u | 0x80000000u;
     audio_frame();
 }
 
