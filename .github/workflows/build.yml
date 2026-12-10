@@ -1,0 +1,26 @@
+name: Build GBA engine
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: devkitpro/devkitarm:latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile engine
+        run: make
+
+      - name: Pad ROM for cube data
+        run: |
+          python3 -c 'from pathlib import Path; p=Path("engine_template.gba"); b=p.read_bytes(); p.write_bytes(b + b"\xff" * max(0, 0x20000 - len(b)))'
+
+      - name: Save built ROM
+        uses: actions/upload-artifact@v4
+        with:
+          name: engine_template
+          path: engine_template.gba
