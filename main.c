@@ -655,7 +655,7 @@ static int clamp_scroll(uint16_t id, int scroll) {
  * The card preview panel (x 134..238). Name and type line wrap over two lines, and the
  * text view scrolls with L/R so nothing is clipped at the panel edge.
  */
-static void draw_card_panel(uint16_t card_id, int show_rules, int scroll) {
+static void draw_card_panel(uint16_t card_id, int show_rules, int scroll, const char* hint) {
     const CubeCard* c = &g_cards[card_id];
     draw_box(134, 17, 104, 141, COL_PANEL, COL_BORDER);
 
@@ -665,7 +665,7 @@ static void draw_card_panel(uint16_t card_id, int show_rules, int scroll) {
         draw_text(138, 113, c->mana_cost, COL_TEXT, 16);
         draw_wrapped(138, 122, 16, 2, c->type_line, COL_MUTED);
         if (c->pt[0]) draw_text(138, 141, c->pt, COL_GREEN, 8);
-        draw_text(138, 149, "[SEL]Text [A]Pick", COL_MUTED, 16);
+        draw_text(138, 149, hint, COL_MUTED, 16);
         return;
     }
 
@@ -688,11 +688,11 @@ static void draw_card_panel(uint16_t card_id, int show_rules, int scroll) {
         int bar_y = track_y + (track_h - bar_h) * scroll / (g_text_lines - TEXT_VISIBLE);
         fill_rect(235, track_y, 1, track_h, COL_BORDER);
         fill_rect(234, bar_y, 2, bar_h, COL_ACCENT);
-        char hint[40];
-        snprintf(hint, sizeof(hint), "[L/R]%d/%d [A]Pick", scroll + 1, g_text_lines);
-        draw_text(138, 149, hint, COL_MUTED, 16);
+        char page[24];
+        snprintf(page, sizeof(page), "[L/R]%d/%d", scroll + 1, g_text_lines);
+        draw_text(138, 149, page, COL_MUTED, 16);
     } else {
-        draw_text(138, 149, "[SEL]Art  [A]Pick", COL_MUTED, 16);
+        draw_text(138, 149, "[SEL]Art", COL_MUTED, 16);
     }
 }
 
@@ -754,7 +754,7 @@ static void run_pool_view(void) {
                 draw_text(14, 80, "Nothing picked yet", COL_MUTED, 18);
             } else {
                 draw_pool_list(cursor, 0);
-                draw_card_panel(g_seat_pools[0][cursor], show_rules, scroll);
+                draw_card_panel(g_seat_pools[0][cursor], show_rules, scroll, "[SEL]Text [B]Back");
             }
         }
         present();
@@ -875,7 +875,8 @@ static int run_draft_loop(void) {
                                      i == cursor ? COL_ACCENT : COL_TEXT, 19);
                     }
 
-                    draw_card_panel(g_packs[pack][human_holder][cursor], show_rules, scroll);
+                    draw_card_panel(g_packs[pack][human_holder][cursor], show_rules, scroll,
+                                    "[SEL]Text [A]Pick");
                 }
                 present();
             }
@@ -912,13 +913,21 @@ static void run_deckbuilder(void) {
     int scroll = 0;
     int dirty = 1;
     const char* land_names[5] = { "Plains", "Island", "Swamp", "Mountain", "Forest" };
+    const char* view_names[3] = { "LIST", "CURVE", "LANDS" };
 
     while (1) {
         poll_keys();
 
         if (key_hit(KEY_B)) { sfx_move(); return; }
+        /*
+         * SELECT opens the card text on the decklist and steps through the deck
+         * screens everywhere else: decklist -> curve -> basic lands -> decklist.
+         */
         if (key_hit(KEY_SELECT)) {
-            show_rules = !show_rules;
+            if (view_mode == 0) show_rules = !show_rules;
+            else if (view_mode == 1) view_mode = 2;
+            else view_mode = 0;
+            cursor = 0;
             scroll = 0;
             dirty = 1;
             sfx_move();
@@ -940,11 +949,19 @@ static void run_deckbuilder(void) {
             if (show_rules && cnt > 0) {
                 if (key_hit(KEY_R)) { scroll += 5; scroll = clamp_scroll(g_seat_pools[0][cursor], scroll); dirty = 1; sfx_move(); }
                 if (key_hit(KEY_L)) { scroll -= 5; scroll = clamp_scroll(g_seat_pools[0][cursor], scroll); dirty = 1; sfx_move(); }
-            } else if (key_hit(KEY_A) && cnt > 0) {
-                g_maindeck[cursor] = !g_maindeck[cursor];
-                dirty = 1;
-                sfx_move();
+            } else {
+                /* L/R step to the other deck screens while the text view is closed. */
+                if (key_hit(KEY_R)) { view_mode = 1; cursor = 0; scroll = 0; dirty = 1; sfx_move(); }
+                if (key_hit(KEY_L)) { view_mode = 2; cursor = 0; scroll = 0; dirty = 1; sfx_move(); }
+                if (key_hit(KEY_A) && cnt > 0) {
+                    g_maindeck[cursor] = !g_maindeck[cursor];
+                    dirty = 1;
+                    sfx_move();
+                }
             }
+        } else if (view_mode == 1) {
+            if (key_hit(KEY_R)) { view_mode = 2; cursor = 0; dirty = 1; sfx_move(); }
+            if (key_hit(KEY_L)) { view_mode = 0; cursor = 0; dirty = 1; sfx_move(); }
         } else if (view_mode == 2) {
             if (key_hit(KEY_UP) && cursor > 0) { cursor--; dirty = 1; sfx_move(); }
             if (key_hit(KEY_DOWN) && cursor < 4) { cursor++; dirty = 1; sfx_move(); }
@@ -979,15 +996,18 @@ static void run_deckbuilder(void) {
             fill_rect(0, 0, SCREEN_W, SCREEN_H, COL_BG);
 
             char hdr[64];
-            snprintf(hdr, sizeof(hdr), "DECK:%d (%d+%dL) [SEL]View [ST]Save",
-                     total_deck, main_cnt, land_cnt);
+            snprintf(hdr, sizeof(hdr), "DECK:%d (%d+%dL) %s [ST]Save",
+                     total_deck, main_cnt, land_cnt, view_names[view_mode]);
             draw_box(2, 2, SCREEN_W - 4, 13, COL_PANEL, COL_BORDER);
             draw_text(6, 5, hdr, total_deck >= 40 ? COL_GREEN : COL_ACCENT, 38);
 
             if (view_mode == 0) {
                 int cnt = g_seat_pool_counts[0];
                 draw_pool_list(cursor, 1);
-                if (cnt > 0) draw_card_panel(g_seat_pools[0][cursor], show_rules, scroll);
+                draw_text(5, 150, "[L/R]View [SEL]Text", COL_MUTED, 21);
+                if (cnt > 0)
+                    draw_card_panel(g_seat_pools[0][cursor], show_rules, scroll,
+                                    "[SEL]Text [A]Deck");
             } else if (view_mode == 1) {
                 draw_box(2, 17, SCREEN_W - 4, 141, COL_PANEL, COL_BORDER);
                 draw_text(10, 23, "MANA CURVE BREAKDOWN", COL_ACCENT, 30);
@@ -1073,7 +1093,7 @@ static void run_cube_browser(void) {
                              idx == cursor ? COL_ACCENT : COL_TEXT, 19);
             }
 
-            draw_card_panel((uint16_t)cursor, show_rules, scroll);
+            draw_card_panel((uint16_t)cursor, show_rules, scroll, "[SEL]Text [B]Back");
         }
         present();
     }
