@@ -128,7 +128,8 @@ static inline int key_hit(uint16_t mask) {
  * blink black for a frame. Everything is composed here instead and pushed to VRAM by
  * DMA at the start of VBlank, which is also where the audio tick runs.
  */
-static uint16_t g_fb[FRAME_PIXELS];
+/* 240x160x2 is 75 KB — far past the 32 KB of IWRAM — so the frame buffer lives in EWRAM. */
+#define g_fb ((uint16_t*)0x02000000)
 
 static void wait_vblank(void) {
     while (REG_VCOUNT >= 160);
@@ -621,7 +622,7 @@ static void draw_card_panel(uint16_t card_id, int show_rules, int scroll) {
         int bar_y = track_y + (track_h - bar_h) * scroll / (g_text_lines - TEXT_VISIBLE);
         fill_rect(235, track_y, 1, track_h, COL_BORDER);
         fill_rect(234, bar_y, 2, bar_h, COL_ACCENT);
-        char hint[24];
+        char hint[40];
         snprintf(hint, sizeof(hint), "[L/R]%d/%d [A]Pick", scroll + 1, g_text_lines);
         draw_text(138, 149, hint, COL_MUTED, 16);
     } else {
@@ -677,7 +678,7 @@ static void run_pool_view(void) {
             dirty = 0;
             fill_rect(0, 0, SCREEN_W, SCREEN_H, COL_BG);
 
-            char hdr[42];
+            char hdr[64];
             snprintf(hdr, sizeof(hdr), "POOL %d/%d  [B]Back", cnt, MAX_POOL_SIZE);
             draw_box(2, 2, SCREEN_W - 4, 13, COL_PANEL, COL_BORDER);
             draw_text(6, 5, hdr, COL_ACCENT, 38);
@@ -792,7 +793,7 @@ static int run_draft_loop(void) {
                     dirty = 0;
                     fill_rect(0, 0, SCREEN_W, SCREEN_H, COL_BG);
 
-                    char hdr[42];
+                    char hdr[64];
                     snprintf(hdr, sizeof(hdr), "P%d Pick %d/%d  Pool:%d [ST]Menu",
                              pack + 1, pick + 1, psize, g_seat_pool_counts[0]);
                     draw_box(2, 2, SCREEN_W - 4, 13, COL_PANEL, COL_BORDER);
@@ -911,7 +912,7 @@ static void run_deckbuilder(void) {
 
             fill_rect(0, 0, SCREEN_W, SCREEN_H, COL_BG);
 
-            char hdr[42];
+            char hdr[64];
             snprintf(hdr, sizeof(hdr), "DECK:%d (%d+%dL) [SEL]View [ST]Save",
                      total_deck, main_cnt, land_cnt);
             draw_box(2, 2, SCREEN_W - 4, 13, COL_PANEL, COL_BORDER);
@@ -989,7 +990,7 @@ static void run_cube_browser(void) {
             dirty = 0;
             fill_rect(0, 0, SCREEN_W, SCREEN_H, COL_BG);
 
-            char hdr[42];
+            char hdr[64];
             snprintf(hdr, sizeof(hdr), "CUBE BROWSER (%d/%lu) [B]Back",
                      cursor + 1, (unsigned long)g_hdr->card_count);
             draw_box(2, 2, SCREEN_W - 4, 13, COL_PANEL, COL_BORDER);
