@@ -1,14 +1,13 @@
 /*
- * GBA MTG Cube Drafter — engine v1.1
+ * GBA MTG Cube Drafter — engine v1.2
  *
- * Changes from v1.0:
- *   - Double buffered drawing: frames are composed in EWRAM and DMA'd to VRAM during
- *     VBlank, so the screen never flashes black while redrawing on input.
- *   - Pause menu (START during a draft): resume, view pool, abandon draft.
- *   - Pool viewer showing the cards picked so far, with art + full name.
- *   - Card name / type line wrap over two lines in the preview panel instead of
- *     being clipped after 16 characters.
- *   - PSG chiptune soundtrack plus pick / menu sound effects.
+ * v1.1: double buffered drawing (no black flash), pause menu with pool viewer,
+ *       two-line name/type wrapping, PSG soundtrack and sound effects.
+ * v1.2: long card text scrolls instead of being clipped. The builder now appends a
+ *       text block (per-card offset + full oracle text) after the art, so a card's
+ *       whole text is available; the header's fourth word holds that block's offset.
+ *       SELECT opens the text view, L/R scroll it. Payloads without the block still
+ *       work: the engine falls back to the 143-character inline rules field.
  */
 #include <stdint.h>
 #include <string.h>
@@ -103,6 +102,8 @@ static const CubeHeader* g_hdr = (const CubeHeader*)CUBE_DATA_ROM_ADDR;
 static const CubeCard*   g_cards = (const CubeCard*)(CUBE_DATA_ROM_ADDR + sizeof(CubeHeader));
 static const uint8_t*    g_synergy = 0;
 static const uint16_t*   g_art_base = 0;
+static const uint32_t*   g_text_index = 0;
+static const char*       g_text_pool = 0;
 static int               g_data_valid = 0;
 
 /* ----------------------------------------------------------------- input */
@@ -418,6 +419,11 @@ static void init_cube_pointers(void) {
         uint32_t syn_bytes = g_hdr->card_count * g_hdr->card_count;
         uint32_t syn_padded = (syn_bytes + 3) & ~3u;
         g_art_base = (const uint16_t*)(CUBE_DATA_ROM_ADDR + syn_offset + syn_padded);
+        /* Optional long-text block: per-card offset (0xFFFFFFFF = use inline rules). */
+        if (g_hdr->flags != 0) {
+            g_text_index = (const uint32_t*)(CUBE_DATA_ROM_ADDR + g_hdr->flags);
+            g_text_pool = (const char*)(g_text_index + g_hdr->card_count);
+        }
     }
 }
 
@@ -488,13 +494,77 @@ static void bot_pick_card(int pack_idx, int seat, int pack_holder) {
     g_pack_counts[pack_idx][pack_holder]--;
 }
 
+/* ------------------------------------------------------------ card text */
+
+#define TEXT_VISIBLE   10
+#define TEXT_BUF_MAX   768
+#define TEXT_LINES_MAX 96
+
+static char     g_text_buf[TEXT_BUF_MAX];
+static uint16_t g_text_line[TEXT_LINES_MAX];
+static int      g_text_lines = 0;
+
+/** Full rules text for a card: the appended block when present, else the inline field. */
+static const char* card_text(uint16_t id) {
+    if (g_text_index && g_text_pool) {
+        uint32_t off = g_text_index[id];
+        if (off != 0xFFFFFFFFu && off < 0x10000u) return g_text_pool + off;
+    }
+    return g_cards[id].rules;
+}
+
+/**
+ * Word-wraps a card's text into g_text_line / g_text_buf, so the text view can show any
+ * slice of it. Breaks on '\n' (ability boundaries) and at the last space that fits.
+ */
+static int layout_text(const char* s, int width) {
+    int lines = 0, len = 0;
+    g_text_lines = 0;
+    if (!s) return 0;
+
+    while (*s && lines < TEXT_LINES_MAX && len < TEXT_BUF_MAX - 2) {
+        const char* p = s;
+        int col = 0, last_space = -1, used = 0;
+
+        while (p[used] && p[used] != '\n' && col < width) {
+            if (p[used] == ' ') last_space = used;
+            used++;
+            col++;
+        }
+        if (p[used] && p[used] != '\n' && last_space > 0) used = last_space;
+
+        g_text_line[lines] = (uint16_t)len;
+        for (int i = 0; i < used && len < TEXT_BUF_MAX - 1; i++) g_text_buf[len++] = p[i];
+        g_text_buf[len++] = 0;
+        lines++;
+
+        s = p + used;
+        while (*s == ' ') s++;
+        if (*s == '\n') s++;
+    }
+    g_text_lines = lines;
+    return lines;
+}
+
+/** Keeps a scroll offset inside the current card's text. */
+static int clamp_scroll(uint16_t id, int scroll) {
+    layout_text(card_text(id), 16);
+    int max = g_text_lines > TEXT_VISIBLE ? g_text_lines - TEXT_VISIBLE : 0;
+    if (scroll > max) scroll = max;
+    if (scroll < 0) scroll = 0;
+    return scroll;
+}
+
 /* ------------------------------------------------------- shared panels */
 
-/* The card preview panel (x 134..238). The name and type line wrap over two lines
- * so a long card never gets clipped mid-word. */
-static void draw_card_panel(uint16_t card_id, int show_rules) {
+/*
+ * The card preview panel (x 134..238). Name and type line wrap over two lines, and the
+ * text view scrolls with L/R so nothing is clipped at the panel edge.
+ */
+static void draw_card_panel(uint16_t card_id, int show_rules, int scroll) {
     const CubeCard* c = &g_cards[card_id];
     draw_box(134, 17, 104, 141, COL_PANEL, COL_BORDER);
+
     if (!show_rules) {
         draw_card_art(138, 20, card_id);
         draw_wrapped(138, 94, 16, 2, c->name, COL_ACCENT);
@@ -502,10 +572,32 @@ static void draw_card_panel(uint16_t card_id, int show_rules) {
         draw_wrapped(138, 122, 16, 2, c->type_line, COL_MUTED);
         if (c->pt[0]) draw_text(138, 141, c->pt, COL_GREEN, 8);
         draw_text(138, 149, "[SEL]Text [A]Pick", COL_MUTED, 16);
+        return;
+    }
+
+    draw_wrapped(138, 21, 16, 2, c->name, COL_ACCENT);
+    draw_text(138, 40, c->mana_cost, COL_TEXT, 16);
+
+    layout_text(card_text(card_id), 16);
+    int max_scroll = g_text_lines > TEXT_VISIBLE ? g_text_lines - TEXT_VISIBLE : 0;
+    if (scroll > max_scroll) scroll = max_scroll;
+    if (scroll < 0) scroll = 0;
+
+    for (int i = 0; i < TEXT_VISIBLE && (scroll + i) < g_text_lines; i++) {
+        draw_text(138, 50 + i * 9, g_text_buf + g_text_line[scroll + i], COL_TEXT, 16);
+    }
+
+    if (g_text_lines > TEXT_VISIBLE) {
+        const int track_y = 50, track_h = 90;
+        int bar_h = track_h * TEXT_VISIBLE / g_text_lines;
+        if (bar_h < 4) bar_h = 4;
+        int bar_y = track_y + (track_h - bar_h) * scroll / (g_text_lines - TEXT_VISIBLE);
+        fill_rect(236, track_y, 1, track_h, COL_BORDER);
+        fill_rect(235, bar_y, 2, bar_h, COL_ACCENT);
+        char hint[24];
+        snprintf(hint, sizeof(hint), "[L/R]%d/%d [A]Pick", scroll + 1, g_text_lines);
+        draw_text(138, 149, hint, COL_MUTED, 16);
     } else {
-        draw_wrapped(138, 21, 16, 2, c->name, COL_ACCENT);
-        draw_text(138, 40, c->mana_cost, COL_TEXT, 16);
-        draw_wrapped(138, 50, 16, 10, c->rules, COL_TEXT);
         draw_text(138, 149, "[SEL]Art  [A]Pick", COL_MUTED, 16);
     }
 }
@@ -537,14 +629,21 @@ static void draw_pool_list(int cursor, int with_marks) {
 
 static void run_pool_view(void) {
     int cursor = 0;
+    int show_rules = 0;
+    int scroll = 0;
     int dirty = 1;
 
     while (1) {
         poll_keys();
         int cnt = g_seat_pool_counts[0];
 
-        if (key_hit(KEY_UP) && cursor > 0) { cursor--; dirty = 1; sfx_move(); }
-        if (key_hit(KEY_DOWN) && cursor < cnt - 1) { cursor++; dirty = 1; sfx_move(); }
+        if (key_hit(KEY_UP) && cursor > 0) { cursor--; scroll = 0; dirty = 1; sfx_move(); }
+        if (key_hit(KEY_DOWN) && cursor < cnt - 1) { cursor++; scroll = 0; dirty = 1; sfx_move(); }
+        if (key_hit(KEY_SELECT)) { show_rules = !show_rules; scroll = 0; dirty = 1; sfx_move(); }
+        if (show_rules && cnt > 0) {
+            if (key_hit(KEY_R)) { scroll += 5; scroll = clamp_scroll(g_seat_pools[0][cursor], scroll); dirty = 1; sfx_move(); }
+            if (key_hit(KEY_L)) { scroll -= 5; scroll = clamp_scroll(g_seat_pools[0][cursor], scroll); dirty = 1; sfx_move(); }
+        }
         if (key_hit(KEY_B) || key_hit(KEY_START)) { sfx_move(); return; }
 
         if (dirty) {
@@ -561,7 +660,7 @@ static void run_pool_view(void) {
                 draw_text(14, 80, "Nothing picked yet", COL_MUTED, 18);
             } else {
                 draw_pool_list(cursor, 0);
-                draw_card_panel(g_seat_pools[0][cursor], 0);
+                draw_card_panel(g_seat_pools[0][cursor], show_rules, scroll);
             }
         }
         present();
@@ -606,11 +705,11 @@ static int run_pause_menu(void) {
 /* ---------------------------------------------------------- draft loop */
 
 static void run_deckbuilder(void);
-static void run_cube_browser(void);
 
 /* Returns 0 when the draft finished, 1 when the player abandoned it. */
 static int run_draft_loop(void) {
     int show_rules = 0;
+    int scroll = 0;
 
     for (int pack = 0; pack < NUM_PACKS; pack++) {
         int dir = (pack % 2 == 0) ? 1 : -1;
@@ -634,9 +733,23 @@ static int run_draft_loop(void) {
                     dirty = 1;
                 }
 
-                if (key_hit(KEY_UP) && cursor > 0) { cursor--; dirty = 1; sfx_move(); }
-                if (key_hit(KEY_DOWN) && cursor < cnt - 1) { cursor++; dirty = 1; sfx_move(); }
-                if (key_hit(KEY_SELECT)) { show_rules = !show_rules; dirty = 1; sfx_move(); }
+                if (key_hit(KEY_UP) && cursor > 0) { cursor--; scroll = 0; dirty = 1; sfx_move(); }
+                if (key_hit(KEY_DOWN) && cursor < cnt - 1) { cursor++; scroll = 0; dirty = 1; sfx_move(); }
+                if (key_hit(KEY_SELECT)) { show_rules = !show_rules; scroll = 0; dirty = 1; sfx_move(); }
+                if (show_rules) {
+                    if (key_hit(KEY_R)) {
+                        scroll += 5;
+                        scroll = clamp_scroll(g_packs[pack][human_holder][cursor], scroll);
+                        dirty = 1;
+                        sfx_move();
+                    }
+                    if (key_hit(KEY_L)) {
+                        scroll -= 5;
+                        scroll = clamp_scroll(g_packs[pack][human_holder][cursor], scroll);
+                        dirty = 1;
+                        sfx_move();
+                    }
+                }
                 if (key_hit(KEY_A)) {
                     uint16_t picked = g_packs[pack][human_holder][cursor];
                     g_seat_pools[0][g_seat_pool_counts[0]++] = picked;
@@ -668,7 +781,7 @@ static int run_draft_loop(void) {
                                      i == cursor ? COL_ACCENT : COL_TEXT, 19);
                     }
 
-                    draw_card_panel(g_packs[pack][human_holder][cursor], show_rules);
+                    draw_card_panel(g_packs[pack][human_holder][cursor], show_rules, scroll);
                 }
                 present();
             }
@@ -701,6 +814,8 @@ static void save_current_deck(int slot) {
 static void run_deckbuilder(void) {
     int cursor = 0;
     int view_mode = 0; /* 0 = pool list, 1 = breakdown, 2 = basics */
+    int show_rules = 0;
+    int scroll = 0;
     int dirty = 1;
     const char* land_names[5] = { "Plains", "Island", "Swamp", "Mountain", "Forest" };
 
@@ -708,7 +823,12 @@ static void run_deckbuilder(void) {
         poll_keys();
 
         if (key_hit(KEY_B)) { sfx_move(); return; }
-        if (key_hit(KEY_SELECT)) { view_mode = (view_mode + 1) % 3; cursor = 0; dirty = 1; sfx_move(); }
+        if (key_hit(KEY_SELECT)) {
+            show_rules = !show_rules;
+            scroll = 0;
+            dirty = 1;
+            sfx_move();
+        }
         if (key_hit(KEY_START)) {
             save_current_deck(0);
             sfx_ok();
@@ -721,9 +841,12 @@ static void run_deckbuilder(void) {
 
         if (view_mode == 0) {
             int cnt = g_seat_pool_counts[0];
-            if (key_hit(KEY_UP) && cursor > 0) { cursor--; dirty = 1; sfx_move(); }
-            if (key_hit(KEY_DOWN) && cursor < cnt - 1) { cursor++; dirty = 1; sfx_move(); }
-            if (key_hit(KEY_A) && cnt > 0) {
+            if (key_hit(KEY_UP) && cursor > 0) { cursor--; scroll = 0; dirty = 1; sfx_move(); }
+            if (key_hit(KEY_DOWN) && cursor < cnt - 1) { cursor++; scroll = 0; dirty = 1; sfx_move(); }
+            if (show_rules && cnt > 0) {
+                if (key_hit(KEY_R)) { scroll += 5; scroll = clamp_scroll(g_seat_pools[0][cursor], scroll); dirty = 1; sfx_move(); }
+                if (key_hit(KEY_L)) { scroll -= 5; scroll = clamp_scroll(g_seat_pools[0][cursor], scroll); dirty = 1; sfx_move(); }
+            } else if (key_hit(KEY_A) && cnt > 0) {
                 g_maindeck[cursor] = !g_maindeck[cursor];
                 dirty = 1;
                 sfx_move();
@@ -770,7 +893,7 @@ static void run_deckbuilder(void) {
             if (view_mode == 0) {
                 int cnt = g_seat_pool_counts[0];
                 draw_pool_list(cursor, 1);
-                if (cnt > 0) draw_card_panel(g_seat_pools[0][cursor], 0);
+                if (cnt > 0) draw_card_panel(g_seat_pools[0][cursor], show_rules, scroll);
             } else if (view_mode == 1) {
                 draw_box(2, 17, SCREEN_W - 4, 141, COL_PANEL, COL_BORDER);
                 draw_text(10, 23, "MANA CURVE BREAKDOWN", COL_ACCENT, 30);
@@ -811,20 +934,28 @@ static void run_deckbuilder(void) {
 
 static void run_cube_browser(void) {
     int cursor = 0;
+    int show_rules = 0;
+    int scroll = 0;
     int dirty = 1;
 
     while (1) {
         poll_keys();
 
         if (key_hit(KEY_B)) { sfx_move(); return; }
-        if (key_hit(KEY_UP) && cursor > 0) { cursor--; dirty = 1; sfx_move(); }
-        if (key_hit(KEY_DOWN) && cursor < (int)g_hdr->card_count - 1) { cursor++; dirty = 1; sfx_move(); }
-        if (key_hit(KEY_L)) { cursor -= 10; if (cursor < 0) cursor = 0; dirty = 1; sfx_move(); }
-        if (key_hit(KEY_R)) {
+        if (key_hit(KEY_UP) && cursor > 0) { cursor--; scroll = 0; dirty = 1; sfx_move(); }
+        if (key_hit(KEY_DOWN) && cursor < (int)g_hdr->card_count - 1) { cursor++; scroll = 0; dirty = 1; sfx_move(); }
+        if (key_hit(KEY_L) && !show_rules) { cursor -= 10; if (cursor < 0) cursor = 0; scroll = 0; dirty = 1; sfx_move(); }
+        if (key_hit(KEY_R) && !show_rules) {
             cursor += 10;
             if (cursor >= (int)g_hdr->card_count) cursor = g_hdr->card_count - 1;
+            scroll = 0;
             dirty = 1;
             sfx_move();
+        }
+        if (key_hit(KEY_SELECT)) { show_rules = !show_rules; scroll = 0; dirty = 1; sfx_move(); }
+        if (show_rules) {
+            if (key_hit(KEY_R)) { scroll += 5; scroll = clamp_scroll((uint16_t)cursor, scroll); dirty = 1; sfx_move(); }
+            if (key_hit(KEY_L)) { scroll -= 5; scroll = clamp_scroll((uint16_t)cursor, scroll); dirty = 1; sfx_move(); }
         }
 
         if (dirty) {
@@ -837,10 +968,10 @@ static void run_cube_browser(void) {
             draw_box(2, 2, SCREEN_W - 4, 13, COL_PANEL, COL_BORDER);
             draw_text(6, 5, hdr, COL_ACCENT, 38);
 
-            int scroll = (cursor > 13) ? cursor - 13 : 0;
+            int list_scroll = (cursor > 13) ? cursor - 13 : 0;
             draw_box(2, 17, 130, 141, COL_PANEL, COL_BORDER);
-            for (int i = 0; i < 14 && (scroll + i) < (int)g_hdr->card_count; i++) {
-                int idx = scroll + i;
+            for (int i = 0; i < 14 && (list_scroll + i) < (int)g_hdr->card_count; i++) {
+                int idx = list_scroll + i;
                 int ry = 20 + i * 9;
                 if (idx == cursor) fill_rect(4, ry - 1, 126, 9, COL_HILITE);
                 fill_rect(5, ry + 1, 4, 5, card_color(g_cards[idx].colors));
@@ -848,7 +979,7 @@ static void run_cube_browser(void) {
                              idx == cursor ? COL_ACCENT : COL_TEXT, 19);
             }
 
-            draw_card_panel((uint16_t)cursor, 0);
+            draw_card_panel((uint16_t)cursor, show_rules, scroll);
         }
         present();
     }
@@ -864,7 +995,7 @@ int main(void) {
     if (!g_data_valid) {
         fill_rect(0, 0, SCREEN_W, SCREEN_H, COL_BG);
         draw_box(10, 30, 220, 100, COL_PANEL, COL_ACCENT);
-        draw_text(22, 46, "GBA MTG CUBE ENGINE v1.1", COL_ACCENT, 32);
+        draw_text(22, 46, "GBA MTG CUBE ENGINE v1.2", COL_ACCENT, 32);
         draw_text(22, 64, "Template ROM booted OK!", COL_GREEN, 32);
         draw_text(22, 82, "Waiting for MTGCUBE_DATA_V1", COL_TEXT, 32);
         draw_text(22, 94, "payload at 0x08020000.", COL_TEXT, 32);
