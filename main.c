@@ -3,6 +3,8 @@
  *
  * v1.1: double buffered drawing (no black flash), pause menu with pool viewer,
  *       two-line name/type wrapping, PSG soundtrack and sound effects.
+ * v1.3: retro fantasy dressing — candlelit parchment palette, bronze framed panels with
+ *       gold corner studs, diamond rules, and a modal (Dorian) melody over a D drone.
  * v1.2: long card text scrolls instead of being clipped. The builder now appends a
  *       text block (per-card offset + full oracle text) after the art, so a card's
  *       whole text is available; the header's fourth word holds that block's offset.
@@ -61,16 +63,17 @@
 
 #define RGB15(r,g,b)  ((uint16_t)(((r)&31) | (((g)&31)<<5) | (((b)&31)<<10)))
 
-/* UI palette */
-#define COL_BG        RGB15(2, 3, 5)
-#define COL_PANEL     RGB15(4, 5, 8)
-#define COL_BORDER    RGB15(9, 11, 16)
-#define COL_HILITE    RGB15(7, 13, 24)
-#define COL_TEXT      RGB15(29, 29, 30)
-#define COL_MUTED     RGB15(16, 17, 20)
-#define COL_ACCENT    RGB15(30, 22, 6)
-#define COL_GREEN     RGB15(8, 26, 12)
-#define COL_RED       RGB15(28, 8, 8)
+/* UI palette — candlelit tavern: midnight ground, leather panels, bronze frames, gold ink */
+#define COL_BG        RGB15(2, 2, 5)
+#define COL_PANEL     RGB15(5, 4, 8)
+#define COL_BORDER    RGB15(14, 10, 5)
+#define COL_INNER     RGB15(8, 6, 11)
+#define COL_HILITE    RGB15(11, 8, 16)
+#define COL_TEXT      RGB15(30, 28, 21)
+#define COL_MUTED     RGB15(15, 13, 11)
+#define COL_ACCENT    RGB15(31, 23, 7)
+#define COL_GREEN     RGB15(11, 24, 10)
+#define COL_RED       RGB15(26, 6, 6)
 
 /* MTG colors */
 #define COL_W         RGB15(30, 29, 24)
@@ -159,12 +162,36 @@ static void fill_rect(int x, int y, int w, int h, uint16_t col) {
     }
 }
 
+/* A three-pixel diamond, the rune used to mark rules and headings. */
+static void draw_diamond(int x, int y, uint16_t col) {
+    fill_rect(x + 1, y, 1, 1, col);
+    fill_rect(x, y + 1, 3, 1, col);
+    fill_rect(x + 1, y + 2, 1, 1, col);
+}
+
+/* A thin rule with a diamond set into its middle. */
+static void draw_rule(int x, int y, int w) {
+    fill_rect(x, y, w, 1, COL_BORDER);
+    draw_diamond(x + w / 2 - 1, y - 1, COL_ACCENT);
+}
+
+/* Panels are framed: bronze edge, inner bevel, gold studs at the corners. */
 static void draw_box(int x, int y, int w, int h, uint16_t fill, uint16_t border) {
     fill_rect(x, y, w, h, fill);
     fill_rect(x, y, w, 1, border);
     fill_rect(x, y + h - 1, w, 1, border);
     fill_rect(x, y, 1, h, border);
     fill_rect(x + w - 1, y, 1, h, border);
+    if (w > 10 && h > 10) {
+        fill_rect(x + 1, y + 1, w - 2, 1, COL_INNER);
+        fill_rect(x + 1, y + h - 2, w - 2, 1, COL_INNER);
+        fill_rect(x + 1, y + 1, 1, h - 2, COL_INNER);
+        fill_rect(x + w - 2, y + 1, 1, h - 2, COL_INNER);
+        fill_rect(x, y, 2, 2, COL_ACCENT);
+        fill_rect(x + w - 2, y, 2, 2, COL_ACCENT);
+        fill_rect(x, y + h - 2, 2, 2, COL_ACCENT);
+        fill_rect(x + w - 2, y + h - 2, 2, 2, COL_ACCENT);
+    }
 }
 
 static void draw_char(int x, int y, char c, uint16_t col) {
@@ -265,19 +292,19 @@ static const uint16_t NOTE_HZ[NOTE_COUNT] = {
 static uint16_t g_note_reg[NOTE_COUNT];
 
 #define MUS_STEPS           32
-#define MUS_FRAMES_PER_STEP 8
+#define MUS_FRAMES_PER_STEP 9
 #define NOTE_REST           0xFF
 
-/* A minor, eight-bar-ish loop: A - A - F - G. */
+/* D Dorian over a D drone: i - i - III - IV, the sound of a village at dusk. */
 static const uint8_t MUS_MELODY[MUS_STEPS] = {
-    24, NOTE_REST, 27, NOTE_REST, 31, NOTE_REST, 29, NOTE_REST,
-    27, NOTE_REST, 24, NOTE_REST, 22, NOTE_REST, 24, NOTE_REST,
-    19, NOTE_REST, 22, NOTE_REST, 24, NOTE_REST, 27, NOTE_REST,
+    24, NOTE_REST, 27, NOTE_REST, 29, NOTE_REST, 27, NOTE_REST,
+    24, NOTE_REST, 22, NOTE_REST, 20, NOTE_REST, 22, NOTE_REST,
+    24, NOTE_REST, 27, NOTE_REST, 29, NOTE_REST, 31, NOTE_REST,
     29, NOTE_REST, 27, NOTE_REST, 24, NOTE_REST, NOTE_REST, NOTE_REST
 };
 static const uint8_t MUS_BASS[MUS_STEPS] = {
-    0, NOTE_REST, NOTE_REST, NOTE_REST, 0, NOTE_REST, NOTE_REST, NOTE_REST,
-    0, NOTE_REST, NOTE_REST, NOTE_REST, 0, NOTE_REST, NOTE_REST, NOTE_REST,
+    5, NOTE_REST, NOTE_REST, NOTE_REST, 5, NOTE_REST, NOTE_REST, NOTE_REST,
+    5, NOTE_REST, NOTE_REST, NOTE_REST, 5, NOTE_REST, NOTE_REST, NOTE_REST,
     8, NOTE_REST, NOTE_REST, NOTE_REST, 8, NOTE_REST, NOTE_REST, NOTE_REST,
     10, NOTE_REST, NOTE_REST, NOTE_REST, 10, NOTE_REST, NOTE_REST, NOTE_REST
 };
@@ -592,8 +619,8 @@ static void draw_card_panel(uint16_t card_id, int show_rules, int scroll) {
         int bar_h = track_h * TEXT_VISIBLE / g_text_lines;
         if (bar_h < 4) bar_h = 4;
         int bar_y = track_y + (track_h - bar_h) * scroll / (g_text_lines - TEXT_VISIBLE);
-        fill_rect(236, track_y, 1, track_h, COL_BORDER);
-        fill_rect(235, bar_y, 2, bar_h, COL_ACCENT);
+        fill_rect(235, track_y, 1, track_h, COL_BORDER);
+        fill_rect(234, bar_y, 2, bar_h, COL_ACCENT);
         char hint[24];
         snprintf(hint, sizeof(hint), "[L/R]%d/%d [A]Pick", scroll + 1, g_text_lines);
         draw_text(138, 149, hint, COL_MUTED, 16);
@@ -995,7 +1022,7 @@ int main(void) {
     if (!g_data_valid) {
         fill_rect(0, 0, SCREEN_W, SCREEN_H, COL_BG);
         draw_box(10, 30, 220, 100, COL_PANEL, COL_ACCENT);
-        draw_text(22, 46, "GBA MTG CUBE ENGINE v1.2", COL_ACCENT, 32);
+        draw_text(22, 46, "GBA MTG CUBE ENGINE v1.3", COL_ACCENT, 32);
         draw_text(22, 64, "Template ROM booted OK!", COL_GREEN, 32);
         draw_text(22, 82, "Waiting for MTGCUBE_DATA_V1", COL_TEXT, 32);
         draw_text(22, 94, "payload at 0x08020000.", COL_TEXT, 32);
@@ -1052,11 +1079,13 @@ int main(void) {
             dirty = 0;
             fill_rect(0, 0, SCREEN_W, SCREEN_H, COL_BG);
 
-            draw_box(12, 14, 216, 36, COL_PANEL, COL_ACCENT);
-            draw_text(24, 22, "GBA MTG CUBE DRAFTER", COL_ACCENT, 30);
+            draw_box(12, 10, 216, 44, COL_PANEL, COL_BORDER);
+            draw_diamond(119, 15, COL_ACCENT);
+            draw_text(60, 22, "GBA MTG CUBE DRAFTER", COL_ACCENT, 20);
             char sub[34];
             snprintf(sub, sizeof(sub), "Cube Loaded: %lu Cards", (unsigned long)g_hdr->card_count);
-            draw_text(24, 34, sub, COL_GREEN, 30);
+            draw_text(51, 33, sub, COL_GREEN, 23);
+            draw_rule(28, 44, 184);
 
             draw_box(12, 58, 216, 86, COL_PANEL, COL_BORDER);
             for (int i = 0; i < 4; i++) {
