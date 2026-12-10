@@ -294,32 +294,58 @@ static const uint16_t NOTE_HZ[NOTE_COUNT] = {
 };
 static uint16_t g_note_reg[NOTE_COUNT];
 
-#define MUS_STEPS           32
-#define MUS_FRAMES_PER_STEP 9
+#define MUS_STEPS           64
+#define MUS_FRAMES_PER_STEP 8    /* eighth notes, ~133 ms each */
+#define ARP_FRAMES          4    /* two arpeggio notes per melody step */
+#define NOTE_HOLD           0xFE /* let the previous note ring on */
 #define NOTE_REST           0xFF
 
-/* D Dorian over a D drone: i - i - III - IV, the sound of a village at dusk. */
+/*
+ * "Embers at the Crossroads" — an original D Dorian tavern loop written for this
+ * engine, so there is no third-party music to license: a fiddle melody, a lute
+ * arpeggio, a walking bass on the wave channel and a brushed shaker.
+ * Notes are held rather than re-struck, so the tune never falls into a silent hole.
+ */
 static const uint8_t MUS_MELODY[MUS_STEPS] = {
-    24, NOTE_REST, 27, NOTE_REST, 29, NOTE_REST, 27, NOTE_REST,
-    24, NOTE_REST, 22, NOTE_REST, 20, NOTE_REST, 22, NOTE_REST,
-    24, NOTE_REST, 27, NOTE_REST, 29, NOTE_REST, 31, NOTE_REST,
-    29, NOTE_REST, 27, NOTE_REST, 24, NOTE_REST, NOTE_REST, NOTE_REST
+    24, NOTE_HOLD, 22, NOTE_HOLD, 20, 19, 17, NOTE_HOLD,
+    19, NOTE_HOLD, 20, NOTE_HOLD, 22, 24, 26, NOTE_HOLD,
+    27, NOTE_HOLD, 26, NOTE_HOLD, 24, 22, 20, NOTE_HOLD,
+    19, NOTE_HOLD, 17, NOTE_HOLD, NOTE_REST, NOTE_REST, 19, 20,
+    29, NOTE_HOLD, 27, NOTE_HOLD, 25, 24, 22, NOTE_HOLD,
+    20, NOTE_HOLD, 22, NOTE_HOLD, 24, NOTE_HOLD, 25, 26,
+    27, NOTE_HOLD, 26, NOTE_HOLD, 24, 22, 19, NOTE_HOLD,
+    20, NOTE_HOLD, 19, NOTE_HOLD, 17, NOTE_HOLD, NOTE_REST, NOTE_REST
 };
+/* Dm | Dm | Bb | C — root, fifth, octave walking figure. */
 static const uint8_t MUS_BASS[MUS_STEPS] = {
-    5, NOTE_REST, NOTE_REST, NOTE_REST, 5, NOTE_REST, NOTE_REST, NOTE_REST,
-    5, NOTE_REST, NOTE_REST, NOTE_REST, 5, NOTE_REST, NOTE_REST, NOTE_REST,
-    8, NOTE_REST, NOTE_REST, NOTE_REST, 8, NOTE_REST, NOTE_REST, NOTE_REST,
-    10, NOTE_REST, NOTE_REST, NOTE_REST, 10, NOTE_REST, NOTE_REST, NOTE_REST
+    5, NOTE_HOLD, 5, NOTE_HOLD, 12, NOTE_HOLD, 5, NOTE_HOLD,
+    5, NOTE_HOLD, 17, NOTE_HOLD, 12, NOTE_HOLD, 5, NOTE_HOLD,
+    5, NOTE_HOLD, 5, NOTE_HOLD, 12, NOTE_HOLD, 5, NOTE_HOLD,
+    5, NOTE_HOLD, 17, NOTE_HOLD, 12, NOTE_HOLD, 5, NOTE_HOLD,
+    1, NOTE_HOLD, 1, NOTE_HOLD, 8, NOTE_HOLD, 1, NOTE_HOLD,
+    1, NOTE_HOLD, 13, NOTE_HOLD, 8, NOTE_HOLD, 1, NOTE_HOLD,
+    3, NOTE_HOLD, 3, NOTE_HOLD, 10, NOTE_HOLD, 3, NOTE_HOLD,
+    3, NOTE_HOLD, 15, NOTE_HOLD, 10, NOTE_HOLD, 3, NOTE_HOLD
 };
+/* 1 = shaker, 2 = soft frame tap. */
 static const uint8_t MUS_DRUM[MUS_STEPS] = {
-    1, 0, 2, 0, 1, 0, 2, 0,
-    1, 0, 2, 0, 1, 0, 2, 0,
-    1, 0, 2, 0, 1, 0, 2, 0,
-    1, 0, 2, 0, 1, 2, 2, 0
+    2, 0, 1, 0, 1, 0, 1, 0, 2, 0, 1, 0, 1, 0, 1, 0,
+    2, 0, 1, 0, 1, 0, 1, 0, 2, 0, 1, 0, 1, 0, 1, 0,
+    2, 0, 1, 0, 1, 0, 1, 0, 2, 0, 1, 0, 1, 0, 1, 0,
+    2, 0, 1, 0, 1, 0, 1, 0, 2, 0, 1, 0, 1, 1, 1, 1
+};
+/* Chord tones per bar, arpeggiated on channel 2. */
+static const uint8_t CHORD_TONES[4][3] = {
+    { 17, 20, 24 },  /* Dm */
+    { 17, 20, 24 },  /* Dm */
+    { 13, 17, 22 },  /* Bb */
+    { 15, 19, 22 }   /* C  */
 };
 
 static int g_mus_step = 0;
 static int g_mus_tick = 0;
+static int g_arp_i = 0;
+static int g_arp_tick = 0;
 
 /* Sound effects play on channel 2, which the soundtrack leaves free. */
 static const uint8_t SFX_PICK[3] = { 27, 31, 36 };
@@ -364,36 +390,74 @@ static void sfx_move(void) { sfx_play(SFX_MOVE, 1, 7); }
 static void sfx_ok(void)   { sfx_play(SFX_OK, 2, 10); }
 static void sfx_pick(void) { sfx_play(SFX_PICK, 3, 12); }
 
+static void arp_note(void) {
+    int bar = g_mus_step / 16;
+    if (bar > 3) bar = 3;
+    uint8_t n = CHORD_TONES[bar][g_arp_i % 3];
+    REG_SOUND2CNT_L = (uint16_t)((5 << 12) | (1 << 6)); /* vol 5, 25% duty, sustained */
+    REG_SOUND2CNT_X = (uint16_t)(g_note_reg[n] | 0x8000);
+}
+
+/*
+ * The button blips share channel 2 with the lute, so while a blip plays the
+ * arpeggio steps aside and is restruck the instant the blip ends (see sfx_tick).
+ */
+static void arp_tick(void) {
+    if (g_sfx_notes) return;
+    if (++g_arp_tick < ARP_FRAMES) return;
+    g_arp_tick = 0;
+    g_arp_i++;
+    arp_note();
+}
+
+static void drum_hit(uint8_t kind) {
+    if (kind == 1) {                     /* brushed shaker */
+        REG_SOUND4CNT_L = (uint16_t)((4 << 12) | (2 << 8));
+        REG_SOUND4CNT_X = (uint16_t)(0x8000 | (1 << 4) | 4);
+    } else {                             /* soft frame tap */
+        REG_SOUND4CNT_L = (uint16_t)((8 << 12) | (3 << 8));
+        REG_SOUND4CNT_X = (uint16_t)(0x8000 | (5 << 4) | 2);
+    }
+}
+
 static void music_tick(void) {
-    if (++g_mus_tick < MUS_FRAMES_PER_STEP) return;
-    g_mus_tick = 0;
+    if (++g_mus_tick >= MUS_FRAMES_PER_STEP) {
+        g_mus_tick = 0;
+        int s = g_mus_step;
+        g_mus_step = (g_mus_step + 1) % MUS_STEPS;
 
-    int s = g_mus_step;
-    g_mus_step = (g_mus_step + 1) % MUS_STEPS;
+        /*
+         * Step time 0 means "no decay": the note holds at full volume until the next
+         * one is struck. A redraw that spills past a frame can no longer open a gap
+         * of silence in the tune, which is what the old decaying envelope did.
+         */
+        uint8_t m = MUS_MELODY[s];
+        if (m == NOTE_REST) {
+            REG_SOUND1CNT_H = 0;
+        } else if (m != NOTE_HOLD) {
+            REG_SOUND1CNT_H = (uint16_t)((8 << 12) | (2 << 6));
+            REG_SOUND1CNT_X = (uint16_t)(g_note_reg[m] | 0x8000);
+        }
 
-    uint8_t m = MUS_MELODY[s];
-    if (m != NOTE_REST) {
-        REG_SOUND1CNT_H = (uint16_t)((9 << 12) | (2 << 8) | (2 << 6)); /* vol 9, decay, 50% duty */
-        REG_SOUND1CNT_X = (uint16_t)(g_note_reg[m] | 0x8000);
+        uint8_t b = MUS_BASS[s];
+        if (b != NOTE_HOLD && b != NOTE_REST) {
+            REG_SOUND3CNT_X = (uint16_t)(g_note_reg[b] | 0x8000);
+        }
+
+        if (MUS_DRUM[s]) drum_hit(MUS_DRUM[s]);
     }
-    uint8_t b = MUS_BASS[s];
-    if (b != NOTE_REST) {
-        REG_SOUND3CNT_X = (uint16_t)(g_note_reg[b] | 0x8000);
-    }
-    uint8_t d = MUS_DRUM[s];
-    if (d == 1) {
-        REG_SOUND4CNT_L = (uint16_t)((13 << 12) | (3 << 8));
-        REG_SOUND4CNT_X = (uint16_t)(0x8000 | (4 << 4) | 0);
-    } else if (d == 2) {
-        REG_SOUND4CNT_L = (uint16_t)((5 << 12) | (4 << 8));
-        REG_SOUND4CNT_X = (uint16_t)(0x8000 | (2 << 4) | 3);
-    }
+    arp_tick();
 }
 
 static void sfx_tick(void) {
     if (!g_sfx_notes) return;
     if (g_sfx_timer > 0) { g_sfx_timer--; return; }
-    if (g_sfx_i >= g_sfx_len) { g_sfx_notes = 0; return; }
+    if (g_sfx_i >= g_sfx_len) {
+        g_sfx_notes = 0;
+        g_arp_tick = 0;
+        arp_note(); /* hand channel 2 straight back to the lute */
+        return;
+    }
     REG_SOUND2CNT_L = (uint16_t)((g_sfx_vol << 12) | (1 << 8) | (1 << 6));
     REG_SOUND2CNT_X = (uint16_t)(g_note_reg[g_sfx_notes[g_sfx_i]] | 0x8000);
     g_sfx_i++;
@@ -1025,7 +1089,7 @@ int main(void) {
     if (!g_data_valid) {
         fill_rect(0, 0, SCREEN_W, SCREEN_H, COL_BG);
         draw_box(10, 30, 220, 100, COL_PANEL, COL_ACCENT);
-        draw_text(22, 46, "GBA MTG CUBE ENGINE v1.3", COL_ACCENT, 32);
+        draw_text(22, 46, "GBA MTG CUBE ENGINE v1.4", COL_ACCENT, 32);
         draw_text(22, 64, "Template ROM booted OK!", COL_GREEN, 32);
         draw_text(22, 82, "Waiting for MTGCUBE_DATA_V1", COL_TEXT, 32);
         draw_text(22, 94, "payload at 0x08020000.", COL_TEXT, 32);
